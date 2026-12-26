@@ -1,0 +1,27 @@
+{
+  "name": "fintech-postgres-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "fintech",
+    "database.password": "fintech_secret",
+    "database.dbname": "fintech_oltp",
+    "topic.prefix": "fintech",
+    "plugin.name": "pgoutput",
+    "slot.name": "fintech_cdc_slot",
+    "publication.name": "fintech_cdc_pub",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "public.accounts,public.merchants,public.transactions,public.ledger_entries",
+    "decimal.handling.mode": "string",
+    "time.precision.mode": "connect",
+    "tombstones.on.delete": "false",
+    "snapshot.mode": "initial",
+    "heartbeat.interval.ms": "10000",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}
