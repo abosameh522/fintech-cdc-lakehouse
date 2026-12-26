@@ -1,0 +1,139 @@
+name: CI — Validate, Unit Tests & Docker Smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-unit-tests:
+    name: Validate Configs, Syntax & Offline Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight validation & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest==8.3.5 PyYAML==6.0.2
+
+      - name: Validate Makefile targets and Docker Compose RAM budget (< 9 GB)
+        run: |
+          make help
+          make -n up register-cdc seed-chaos analytics reconcile test-e2e test-chaos stats >/dev/null
+          make validate-compose
+
+      - name: Validate YAML workflows, dbt configs, JSON, SQL, and shell scripts
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import json
+          import yaml
+
+          yaml_files = [
+              Path(".github/workflows/ci.yml"),
+              Path(".github/workflows/e2e-chaos.yml"),
+              Path("analytics/dbt_fintech/dbt_project.yml"),
+              Path("analytics/dbt_fintech/profiles.yml"),
+              Path("analytics/dbt_fintech/models/staging/sources.yml"),
+              Path("analytics/dbt_fintech/models/marts/schema.yml"),
+          ]
+          for path in yaml_files:
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              assert data is not None, f"Empty YAML: {path}"
+              print(f"  OK YAML: {path}")
+
+          conn_path = Path("infra/debezium/fintech-pg-connector.json")
+          conn = json.loads(conn_path.read_text(encoding="utf-8"))
+          assert conn["config"]["decimal.handling.mode"] == "string"
+          assert conn["config"]["plugin.name"] == "pgoutput"
+          print(f"  OK JSON: {conn_path}")
+          EOF
+          bash -n infra/debezium/register-connector.sh
+          test -x infra/debezium/register-connector.sh
+
+      - name: Compile-check all Python modules
+        run: python3 -m compileall -q producer streaming analytics tests
+
+      - name: Run offline unit tests (88 tests)
+        run: pytest tests/test_unit_transformations.py -v
+
+  docker-build-and-smoke:
+    name: Docker Build, Baked Assets & Core Infra Smoke
+    needs: validate-and-unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build custom images (spark-streaming, chaos-producer, analytics)
+        run: make build
+
+      - name: Verify all 6 baked Spark/Kafka/Iceberg/AWS JARs
+        run: |
+          docker compose run --rm --no-deps --entrypoint bash spark-streaming -c '
+            for jar in \
+              iceberg-spark-runtime-3.5_2.12-1.6.1.jar \
+              iceberg-aws-bundle-1.6.1.jar \
+              spark-sql-kafka-0-10_2.12-3.5.3.jar \
+              spark-token-provider-kafka-0-10_2.12-3.5.3.jar \
+              kafka-clients-3.5.1.jar \
+              commons-pool2-2.11.1.jar; do
+              test -s "/opt/spark/jars/$jar" || { echo "MISSING JAR: $jar"; exit 1; }
+            done
+            echo "All 6 Spark/Kafka/Iceberg/AWS JARs verified!"
+          '
+
+      - name: Verify baked DuckDB extensions load offline
+        run: |
+          docker compose run --rm --no-deps analytics python3 -c "
+          import duckdb
+          con = duckdb.connect()
+          con.execute('LOAD httpfs; LOAD avro; LOAD iceberg;')
+          print('DuckDB httpfs + avro + iceberg extensions loaded offline!')
+          "
+
+      - name: Boot core infra services and verify healthchecks
+        run: |
+          docker compose up -d postgres kafka debezium minio minio-init iceberg-rest
+          for svc in postgres kafka debezium minio iceberg-rest; do
+            echo "Waiting for fintech-$svc to become healthy..."
+            timeout 150 bash -c "until [ \"\$(docker inspect -f '{{.State.Health.Status}}' fintech-$svc)\" = 'healthy' ]; do sleep 3; done"
+          done
+          test "$(docker inspect -f '{{.State.ExitCode}}' fintech-minio-init)" = "0"
+
+          WAL_LEVEL=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "SHOW wal_level;")
+          test "$WAL_LEVEL" = "logical"
+          docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "\dt public.*" | grep -q "transactions"
+          curl -sf http://localhost:8083/connectors >/dev/null
+          curl -sf http://localhost:8181/v1/config | python3 -c "import sys, json; d = json.load(sys.stdin); assert 'defaults' in d and 'overrides' in d, d"
+          curl -sf http://localhost:8181/v1/namespaces | python3 -c "import sys, json; d = json.load(sys.stdin); assert isinstance(d.get('namespaces'), list), d"
+          echo "Core infra smoke checks PASSED!"
+
+      - name: Capture live memory footprint
+        if: always()
+        run: make stats || true
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100 postgres kafka debezium minio iceberg-rest || true
+
+      - name: Tear down Docker stack and volumes
+        if: always()
+        run: make down-clean

@@ -1,0 +1,802 @@
+name: E2E & Chaos Verification
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-chaos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-chaos:
+    name: Live CDC, Iceberg, dbt Gold, Reconciliation & SIGKILL Chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 for host validation and live pytest suite
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate docker-compose.yml, RAM budget (< 9 GB), and connector JSON
+        run: |
+          mkdir -p streaming producer analytics tests
+          docker compose config -q
+          python3 - <<'EOF'
+          import json, subprocess
+
+          cfg = json.loads(
+              subprocess.check_output(["docker", "compose", "config", "--format", "json"])
+          )
+          total_mb = 0.0
+          for name, svc in cfg["services"].items():
+              ml = svc.get("mem_limit")
+              assert ml is not None, f"Service {name} missing mem_limit"
+              mb = int(ml) / (1024 * 1024)
+              total_mb += mb
+              if name != "minio-init":
+                  assert "healthcheck" in svc, f"Service {name} missing healthcheck"
+              print(f"  {name:18s} mem_limit={mb:.0f} MB  healthcheck={'healthcheck' in svc}")
+          print(f"Total mem_limit across all services: {total_mb:.1f} MB")
+          assert total_mb < 9000, f"RAM budget exceeded: {total_mb:.1f} MB >= 9000 MB"
+          EOF
+          python3 -m json.tool infra/debezium/fintech-pg-connector.json >/dev/null
+          bash -n infra/debezium/register-connector.sh
+          test -x infra/debezium/register-connector.sh
+
+      - name: Build custom images (spark-streaming, chaos-producer, analytics)
+        run: docker compose build spark-streaming chaos-producer analytics
+
+      - name: Verify all 6 baked Spark/Kafka/Iceberg/AWS JARs
+        run: |
+          docker compose run --rm --no-deps --entrypoint bash spark-streaming -c '
+            for jar in \
+              iceberg-spark-runtime-3.5_2.12-1.6.1.jar \
+              iceberg-aws-bundle-1.6.1.jar \
+              spark-sql-kafka-0-10_2.12-3.5.3.jar \
+              spark-token-provider-kafka-0-10_2.12-3.5.3.jar \
+              kafka-clients-3.5.1.jar \
+              commons-pool2-2.11.1.jar; do
+              test -s "/opt/spark/jars/$jar" || { echo "MISSING JAR: $jar"; exit 1; }
+              ls -lh "/opt/spark/jars/$jar"
+            done
+            echo "All 6 Spark/Kafka/Iceberg/AWS JARs verified!"
+          '
+
+      - name: Verify baked DuckDB httpfs, avro, and iceberg extensions offline
+        run: |
+          docker compose run --rm --no-deps analytics python3 -c "
+          import duckdb
+          con = duckdb.connect()
+          con.execute('LOAD httpfs; LOAD avro; LOAD iceberg;')
+          print('DuckDB httpfs + avro + iceberg extensions loaded offline!')
+          "
+
+      - name: Verify chaos-producer runtime imports
+        run: |
+          docker compose run --rm --no-deps chaos-producer python3 -c "
+          import psycopg2, kafka, requests, faker
+          import producer.chaos_producer
+          print('chaos-producer Python dependencies and module verified!')
+          "
+
+      - name: Start Core Infrastructure
+        run: |
+          docker compose up -d postgres kafka debezium minio minio-init iceberg-rest
+          for svc in postgres kafka debezium minio iceberg-rest; do
+            echo "Waiting for fintech-$svc to become healthy..."
+            timeout 150 bash -c "until [ \"\$(docker inspect -f '{{.State.Health.Status}}' fintech-$svc)\" = 'healthy' ]; do sleep 3; done"
+            echo "fintech-$svc is healthy!"
+          done
+          test "$(docker inspect -f '{{.State.ExitCode}}' fintech-minio-init)" = "0"
+          echo "fintech-minio-init exited cleanly with code 0!"
+
+      - name: Verify PostgreSQL Logical Replication, Iceberg REST & Debezium API
+        run: |
+          echo "=== wal_level ==="
+          WAL_LEVEL=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "SHOW wal_level;")
+          echo "wal_level=$WAL_LEVEL"
+          test "$WAL_LEVEL" = "logical"
+
+          echo "=== iceberg_catalog DB ==="
+          HAS_ICEBERG_DB=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "SELECT 1 FROM pg_database WHERE datname='iceberg_catalog';")
+          echo "has_iceberg_db=$HAS_ICEBERG_DB"
+          test "$HAS_ICEBERG_DB" = "1"
+
+          echo "=== public tables ==="
+          TABLES=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename;")
+          echo "$TABLES"
+          for tbl in accounts merchants transactions ledger_entries; do
+            echo "$TABLES" | grep -qx "$tbl"
+          done
+
+          echo "=== Debezium /connectors ==="
+          DBZ_RESP=$(curl -sf http://localhost:8083/connectors)
+          echo "debezium=$DBZ_RESP"
+
+          echo "=== Iceberg REST /v1/config & /v1/namespaces ==="
+          ICE_RESP=$(curl -sf http://localhost:8181/v1/config)
+          echo "iceberg_config=$ICE_RESP"
+          echo "$ICE_RESP" | python3 -c "import sys, json; d = json.load(sys.stdin); assert 'defaults' in d and 'overrides' in d, d"
+
+          NS_RESP=$(curl -sf http://localhost:8181/v1/namespaces)
+          echo "iceberg_namespaces=$NS_RESP"
+          echo "$NS_RESP" | python3 -c "import sys, json; d = json.load(sys.stdin); assert isinstance(d.get('namespaces'), list), d"
+
+          echo "All core infrastructure checks passed!"
+
+      - name: Verify Debezium CDC (Idempotent Connector Registration)
+        run: |
+          ./infra/debezium/register-connector.sh
+          # Re-run to verify idempotent update path
+          ./infra/debezium/register-connector.sh
+          curl -sf http://localhost:8083/connectors/fintech-postgres-connector/status | python3 -c "
+          import sys, json
+          s = json.load(sys.stdin)
+          assert s['connector']['state'] == 'RUNNING', s
+          assert s['tasks'][0]['state'] == 'RUNNING', s
+          print('Debezium connector + task 0 RUNNING (idempotent check passed)!')
+          "
+
+      - name: Run Chaos Producer Deterministic Batch
+        run: |
+          docker compose run --rm chaos-producer python3 -m producer.chaos_producer \
+            --mode batch --accounts 10 --merchants 5 --txns 40 --late-txns 5 \
+            --fraud-bursts 1 --duplicates 10 --malformed 5 --seed 42 \
+            > /tmp/producer_summary.json
+          cat /tmp/producer_summary.json
+          python3 - <<'EOF'
+          import json
+          from decimal import Decimal
+          with open("/tmp/producer_summary.json", "r", encoding="utf-8") as f:
+              s = json.load(f)
+          assert s["accounts_created"] == 10, s
+          assert s["merchants_created"] == 5, s
+          assert s["valid_txns"] == 40, s
+          assert s["late_txns"] == 5, s
+          assert s["fraud_burst_txns"] == 6, s
+          assert s["total_pg_txns"] == 51, s
+          assert s["duplicates_sent"] == 10, s
+          assert s["malformed_sent"] == 5, s
+          assert s["ledger_net_balance"] == "0.0000", s
+          assert Decimal(s["total_pg_amount"]) > Decimal("0.0000"), s
+          print("Chaos producer summary JSON verified!")
+          EOF
+
+      - name: Verify PostgreSQL Row Counts, Sums & Double-Entry Balance
+        run: |
+          docker compose exec -T postgres psql -U fintech -d fintech_oltp -v ON_ERROR_STOP=1 -c "
+            SELECT 'accounts' AS tbl, COUNT(*) FROM public.accounts
+            UNION ALL SELECT 'merchants', COUNT(*) FROM public.merchants
+            UNION ALL SELECT 'transactions', COUNT(*) FROM public.transactions
+            UNION ALL SELECT 'ledger_entries', COUNT(*) FROM public.ledger_entries;
+          "
+          BALANCE=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "
+            SELECT COALESCE(SUM(CASE WHEN entry_type='DEBIT' THEN amount ELSE -amount END), 0)::NUMERIC(18,4)
+            FROM public.ledger_entries;
+          ")
+          echo "Double-entry ledger net balance: $BALANCE"
+          test "$BALANCE" = "0.0000"
+
+          IMBALANCED_TXNS=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "
+            SELECT COUNT(*) FROM (
+              SELECT transaction_id
+              FROM public.ledger_entries
+              GROUP BY transaction_id
+              HAVING COUNT(*) <> 2
+                 OR SUM(CASE WHEN entry_type='DEBIT' THEN amount ELSE -amount END) <> 0
+            ) t;
+          ")
+          echo "Imbalanced transactions: $IMBALANCED_TXNS"
+          test "$IMBALANCED_TXNS" = "0"
+
+          PG_STATS=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "
+            SELECT COUNT(*) || '|' || SUM(amount)::NUMERIC(18,4) || '|' || SUM(fee_amount)::NUMERIC(18,4)
+            FROM public.transactions;
+          ")
+          echo "PG_STATS=$PG_STATS"
+          python3 - "$PG_STATS" <<'EOF'
+          import json, sys
+          cnt, amt, fee = sys.argv[1].split("|")
+          with open("/tmp/producer_summary.json", "r", encoding="utf-8") as f:
+              s = json.load(f)
+          assert int(cnt) == s["total_pg_txns"] == 51, (cnt, s)
+          assert amt == s["total_pg_amount"], (amt, s)
+          assert fee == s["total_pg_fee_amount"], (fee, s)
+          print(f"Exact Postgres parity verified: count={cnt}, amount={amt}, fee={fee}")
+          EOF
+
+      - name: Verify Kafka WAL CDC Topics, Exact Decimal Strings & Poison Pills
+        run: |
+          echo "=== Waiting for Debezium CDC topics & offsets ==="
+          for i in $(seq 1 30); do
+            TOPICS=$(docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list)
+            if echo "$TOPICS" | grep -qx "fintech.public.transactions" \
+              && echo "$TOPICS" | grep -qx "fintech.public.accounts" \
+              && echo "$TOPICS" | grep -qx "fintech.public.merchants" \
+              && echo "$TOPICS" | grep -qx "fintech.public.ledger_entries"; then
+              TXN_OFF=$(docker compose exec -T kafka /opt/kafka/bin/kafka-get-offsets.sh \
+                --bootstrap-server kafka:29092 --topic fintech.public.transactions --time -1 | awk -F: '{s+=$3} END {print s+0}')
+              if [ "$TXN_OFF" -ge 66 ]; then
+                echo "All 4 CDC topics ready (fintech.public.transactions offset=$TXN_OFF)!"
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          for tbl in accounts merchants transactions ledger_entries; do
+            docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list | grep -qx "fintech.public.$tbl"
+            OFF=$(docker compose exec -T kafka /opt/kafka/bin/kafka-get-offsets.sh \
+              --bootstrap-server kafka:29092 --topic "fintech.public.$tbl" --time -1 | awk -F: '{s+=$3} END {print s+0}')
+            echo "Topic fintech.public.$tbl offsets=$OFF"
+            test "$OFF" -gt 0
+          done
+
+          MSG_COUNT=$(docker compose exec -T kafka /opt/kafka/bin/kafka-get-offsets.sh \
+            --bootstrap-server kafka:29092 --topic fintech.public.transactions --time -1 | awk -F: '{s+=$3} END {print s+0}')
+          echo "Kafka fintech.public.transactions total messages: $MSG_COUNT"
+          test "$MSG_COUNT" -ge 60
+
+          SUMMARY_JSON=$(cat /tmp/producer_summary.json)
+          docker compose run --rm -e SUMMARY_JSON="$SUMMARY_JSON" chaos-producer python3 - <<'EOF'
+          import json, os, re
+          from collections import Counter
+          from datetime import datetime
+          from decimal import Decimal, InvalidOperation
+          from kafka import KafkaConsumer
+
+          DECIMAL_RE = re.compile(r"^-?\d+\.\d{4}$")
+          summary = json.loads(os.environ["SUMMARY_JSON"])
+
+          consumer = KafkaConsumer(
+              "fintech.public.transactions",
+              bootstrap_servers=["kafka:29092"],
+              auto_offset_reset="earliest",
+              enable_auto_commit=False,
+              consumer_timeout_ms=10000,
+          )
+
+          cdc_events = []
+          dup_events = []
+          poison_counts = Counter()
+          total_msgs = 0
+
+          for msg in consumer:
+              total_msgs += 1
+              raw = msg.value.decode("utf-8", errors="replace") if msg.value is not None else ""
+              try:
+                  env = json.loads(raw)
+              except json.JSONDecodeError:
+                  poison_counts["MALFORMED_JSON"] += 1
+                  continue
+
+              after = env.get("after") or {}
+              if not after.get("transaction_id"):
+                  poison_counts["MISSING_REQUIRED_FIELD"] += 1
+                  continue
+
+              amt_raw = after.get("amount")
+              fee_raw = after.get("fee_amount")
+              assert isinstance(amt_raw, str), f"Expected amount as str (decimal.handling.mode=string), got {type(amt_raw)}: {amt_raw!r}"
+              assert isinstance(fee_raw, str), f"Expected fee_amount as str (decimal.handling.mode=string), got {type(fee_raw)}: {fee_raw!r}"
+
+              try:
+                  amt = Decimal(amt_raw)
+                  fee = Decimal(fee_raw)
+              except InvalidOperation:
+                  poison_counts["INVALID_DECIMAL"] += 1
+                  continue
+
+              assert DECIMAL_RE.match(amt_raw), f"Unexpected decimal format for amount: {amt_raw!r}"
+              assert DECIMAL_RE.match(fee_raw), f"Unexpected decimal format for fee_amount: {fee_raw!r}"
+
+              if amt <= Decimal("0.0000"):
+                  poison_counts["INVALID_AMOUNT"] += 1
+                  continue
+
+              event_time_raw = after.get("event_time")
+              try:
+                  assert isinstance(event_time_raw, str)
+                  datetime.fromisoformat(event_time_raw.replace("Z", "+00:00"))
+              except Exception:
+                  poison_counts["INVALID_TIMESTAMP"] += 1
+                  continue
+
+              source = env.get("source") or {}
+              if source.get("txId") is not None and source.get("lsn") is not None:
+                  assert source.get("connector") == "postgresql", source
+                  assert env.get("op") in ("c", "r"), env.get("op")
+                  cdc_events.append((after, amt, fee))
+              else:
+                  dup_events.append((after, amt, fee))
+
+          consumer.close()
+
+          cdc_txn_ids = {a["transaction_id"] for a, _, _ in cdc_events}
+          cdc_sum = sum((amt for _, amt, _ in cdc_events), Decimal("0.0000"))
+          cdc_fee_sum = sum((fee for _, _, fee in cdc_events), Decimal("0.0000"))
+
+          acct_counts = Counter(a["account_id"] for a, _, _ in cdc_events)
+          acct_max_amt = {}
+          for a, amt, _ in cdc_events:
+              aid = a["account_id"]
+              if aid not in acct_max_amt or amt > acct_max_amt[aid]:
+                  acct_max_amt[aid] = amt
+
+          print(f"Total Kafka msgs={total_msgs}")
+          print(f"WAL CDC msgs={len(cdc_events)} (unique txns={len(cdc_txn_ids)}, sum={cdc_sum:.4f}, fee={cdc_fee_sum:.4f})")
+          print(f"Duplicate msgs={len(dup_events)}")
+          print(f"Poison pills={dict(poison_counts)} (total={sum(poison_counts.values())})")
+          print(f"Sample WAL CDC event: {json.dumps(cdc_events[0][0])}")
+
+          assert total_msgs == 66, f"Expected 66 total messages, got {total_msgs}"
+          assert len(cdc_events) == 51, f"Expected 51 WAL CDC events, got {len(cdc_events)}"
+          assert len(cdc_txn_ids) == 51, f"Expected 51 unique WAL CDC txn IDs, got {len(cdc_txn_ids)}"
+          assert f"{cdc_sum:.4f}" == summary["total_pg_amount"], (f"{cdc_sum:.4f}", summary["total_pg_amount"])
+          assert f"{cdc_fee_sum:.4f}" == summary["total_pg_fee_amount"], (f"{cdc_fee_sum:.4f}", summary["total_pg_fee_amount"])
+          assert len(dup_events) == 10, f"Expected 10 duplicate webhooks, got {len(dup_events)}"
+          assert sum(poison_counts.values()) == 5, f"Expected 5 poison pills, got {poison_counts}"
+          for expected_err in ("MALFORMED_JSON", "MISSING_REQUIRED_FIELD", "INVALID_DECIMAL", "INVALID_AMOUNT", "INVALID_TIMESTAMP"):
+              assert poison_counts[expected_err] == 1, f"Missing poison pill archetype {expected_err}: {poison_counts}"
+
+          # Verify fraud burst account has >= 6 txns and spike >= 3500.0000
+          burst_acct = summary["fraud_burst_accounts"][0]
+          assert acct_counts[burst_acct] >= 6, f"Expected >=6 txns for fraud burst account {burst_acct}, got {acct_counts[burst_acct]}"
+          assert acct_max_amt[burst_acct] >= Decimal("3500.0000"), f"Expected spike >=3500.0000, got {acct_max_amt[burst_acct]}"
+
+          # Also verify ledger_entries CDC topic exact decimal string serialization & zero balance
+          l_consumer = KafkaConsumer(
+              "fintech.public.ledger_entries",
+              bootstrap_servers=["kafka:29092"],
+              auto_offset_reset="earliest",
+              enable_auto_commit=False,
+              consumer_timeout_ms=10000,
+          )
+          ledger_cnt = 0
+          ledger_net = Decimal("0.0000")
+          for msg in l_consumer:
+              env = json.loads(msg.value.decode("utf-8"))
+              after = env["after"]
+              amt_raw = after["amount"]
+              assert isinstance(amt_raw, str) and DECIMAL_RE.match(amt_raw), f"Invalid ledger decimal string: {amt_raw!r}"
+              amt = Decimal(amt_raw)
+              ledger_net += amt if after["entry_type"] == "DEBIT" else -amt
+              ledger_cnt += 1
+          l_consumer.close()
+
+          print(f"WAL CDC ledger_entries={ledger_cnt}, net_balance={ledger_net:.4f}")
+          assert ledger_cnt == summary["ledger_entries_created"], (ledger_cnt, summary["ledger_entries_created"])
+          assert ledger_net == Decimal("0.0000"), f"Ledger CDC imbalance: {ledger_net:.4f}"
+          print("All Debezium CDC + Exact Decimal String + Poison Pill assertions PASSED!")
+          EOF
+
+      - name: Start Spark Structured Streaming
+        run: |
+          docker compose up -d spark-streaming
+          echo "Waiting for fintech-spark-streaming Spark UI (port 4040) to become healthy..."
+          timeout 180 bash -c "until [ \"\$(docker inspect -f '{{.State.Health.Status}}' fintech-spark-streaming)\" = 'healthy' ]; do sleep 3; done"
+          echo "fintech-spark-streaming is healthy!"
+          curl -sf http://localhost:4040/api/v1/applications | head -c 500
+          echo ""
+
+      - name: Verify Spark Iceberg Pipeline (Bronze, Silver, DLQ & Fraud Alerts)
+        run: |
+          SUMMARY_JSON=$(cat /tmp/producer_summary.json)
+          docker compose run --rm -T --no-deps \
+            -e SUMMARY_JSON="$SUMMARY_JSON" \
+            -e SPARK_DRIVER_MEMORY="512m" \
+            --entrypoint bash \
+            spark-streaming -c 'cat > /tmp/verify_iceberg.py && /opt/spark/bin/spark-submit --master local[1] --driver-memory 512m --conf spark.ui.enabled=false --conf spark.sql.catalog.lakehouse.cache-enabled=false /tmp/verify_iceberg.py' <<'EOF'
+          import json, os, time
+          from collections import Counter
+          from decimal import Decimal
+          from streaming.config import build_spark_session, load_config
+
+          summary = json.loads(os.environ["SUMMARY_JSON"])
+          cfg = load_config()
+          spark = build_spark_session(
+              "iceberg-verifier",
+              cfg,
+              enable_ui=False,
+              master_override="local[1]",
+              driver_memory_override="512m",
+              shuffle_partitions_override=2,
+          )
+
+          all_tables = (
+              cfg.bronze_transactions_raw_table,
+              cfg.bronze_transactions_dlq_table,
+              cfg.silver_transactions_table,
+              cfg.silver_accounts_table,
+              cfg.silver_merchants_table,
+              cfg.silver_ledger_entries_table,
+              cfg.silver_fraud_alerts_table,
+          )
+
+          # Poll until all 5 streaming queries have drained the seeded Kafka backlog
+          ready = False
+          for attempt in range(30):
+              try:
+                  for tbl in all_tables:
+                      spark.sql(f"REFRESH TABLE {tbl}")
+                  raw_cnt = spark.sql(f"SELECT COUNT(*) FROM {cfg.bronze_transactions_raw_table}").collect()[0][0]
+                  dlq_cnt = spark.sql(f"SELECT COUNT(*) FROM {cfg.bronze_transactions_dlq_table}").collect()[0][0]
+                  slv_txns = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_transactions_table}").collect()[0][0]
+                  slv_accts = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_accounts_table}").collect()[0][0]
+                  slv_merch = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_merchants_table}").collect()[0][0]
+                  slv_ledger = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_ledger_entries_table}").collect()[0][0]
+                  fraud_cnt = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_fraud_alerts_table}").collect()[0][0]
+                  print(
+                      f"[poll {attempt+1}] raw={raw_cnt} dlq={dlq_cnt} txns={slv_txns} "
+                      f"accts={slv_accts} merch={slv_merch} ledger={slv_ledger} fraud={fraud_cnt}"
+                  )
+                  if (
+                      raw_cnt >= 66
+                      and dlq_cnt >= 5
+                      and slv_txns >= 51
+                      and slv_accts >= 10
+                      and slv_merch >= 5
+                      and slv_ledger >= 88
+                      and fraud_cnt >= 1
+                  ):
+                      ready = True
+                      break
+              except Exception as exc:
+                  print(f"[poll {attempt+1}] waiting for tables: {exc}")
+              time.sleep(3)
+
+          assert ready, "Timed out waiting for Spark Structured Streaming to drain seeded backlog"
+
+          raw_cnt = spark.sql(f"SELECT COUNT(*) FROM {cfg.bronze_transactions_raw_table}").collect()[0][0]
+          raw_distinct = spark.sql(f"SELECT COUNT(DISTINCT raw_event_id) FROM {cfg.bronze_transactions_raw_table}").collect()[0][0]
+          dlq_rows = spark.sql(
+              f"SELECT error_code, COUNT(*) AS cnt FROM {cfg.bronze_transactions_dlq_table} GROUP BY error_code"
+          ).collect()
+          dlq_by_code = {r["error_code"]: r["cnt"] for r in dlq_rows}
+          dlq_cnt = sum(dlq_by_code.values())
+          dlq_distinct = spark.sql(f"SELECT COUNT(DISTINCT dlq_id) FROM {cfg.bronze_transactions_dlq_table}").collect()[0][0]
+
+          slv_row = spark.sql(
+              f"""
+              SELECT
+                  COUNT(*) AS cnt,
+                  COUNT(DISTINCT transaction_id) AS distinct_cnt,
+                  CAST(SUM(amount) AS STRING) AS sum_amt,
+                  CAST(SUM(fee_amount) AS STRING) AS sum_fee,
+                  SUM(CASE WHEN event_time < updated_at - INTERVAL 90 SECONDS THEN 1 ELSE 0 END) AS late_cnt
+              FROM {cfg.silver_transactions_table}
+              """
+          ).collect()[0]
+
+          slv_accts = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_accounts_table}").collect()[0][0]
+          slv_accts_distinct = spark.sql(f"SELECT COUNT(DISTINCT account_id) FROM {cfg.silver_accounts_table}").collect()[0][0]
+          slv_merch = spark.sql(f"SELECT COUNT(*) FROM {cfg.silver_merchants_table}").collect()[0][0]
+          slv_merch_distinct = spark.sql(f"SELECT COUNT(DISTINCT merchant_id) FROM {cfg.silver_merchants_table}").collect()[0][0]
+
+          ledger_row = spark.sql(
+              f"""
+              SELECT
+                  COUNT(*) AS cnt,
+                  COUNT(DISTINCT ledger_entry_id) AS distinct_cnt,
+                  CAST(COALESCE(SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE -amount END), 0) AS STRING) AS net_bal
+              FROM {cfg.silver_ledger_entries_table}
+              """
+          ).collect()[0]
+
+          fraud_rows = spark.sql(
+              f"""
+              SELECT alert_id, account_id, window_start, window_end, txn_count,
+                     CAST(window_total_amount AS STRING) AS window_total_amount,
+                     CAST(max_single_amount AS STRING) AS max_single_amount,
+                     alert_type, severity
+              FROM {cfg.silver_fraud_alerts_table}
+              ORDER BY detected_at DESC
+              """
+          ).collect()
+
+          print(f"Bronze Raw={raw_cnt} (distinct={raw_distinct})")
+          print(f"Bronze DLQ={dlq_cnt} (distinct={dlq_distinct}) by_code={dlq_by_code}")
+          print(
+              f"Silver Txns={slv_row['cnt']} (distinct={slv_row['distinct_cnt']}, "
+              f"sum={slv_row['sum_amt']}, fee={slv_row['sum_fee']}, late={slv_row['late_cnt']})"
+          )
+          print(f"Silver Accounts={slv_accts} (distinct={slv_accts_distinct}), Merchants={slv_merch} (distinct={slv_merch_distinct})")
+          print(f"Silver Ledger={ledger_row['cnt']} (distinct={ledger_row['distinct_cnt']}, net={ledger_row['net_bal']})")
+          print(f"Silver FraudAlerts={len(fraud_rows)}")
+          for fr in fraud_rows:
+              print(f"  ALERT: acct={fr['account_id']} type={fr['alert_type']} sev={fr['severity']} cnt={fr['txn_count']} total={fr['window_total_amount']} max={fr['max_single_amount']}")
+
+          # Verify exact counts & zero duplicates
+          assert raw_cnt == raw_distinct == 66, (raw_cnt, raw_distinct)
+          assert dlq_cnt == dlq_distinct == 5, (dlq_cnt, dlq_distinct)
+          for expected_err in ("MALFORMED_JSON", "MISSING_REQUIRED_FIELD", "INVALID_DECIMAL", "INVALID_AMOUNT", "INVALID_TIMESTAMP"):
+              assert dlq_by_code.get(expected_err) == 1, f"Missing/duplicate DLQ error_code {expected_err}: {dlq_by_code}"
+
+          assert slv_row["cnt"] == slv_row["distinct_cnt"] == 51, slv_row
+          assert slv_row["sum_amt"] == summary["total_pg_amount"], (slv_row["sum_amt"], summary["total_pg_amount"])
+          assert slv_row["sum_fee"] == summary["total_pg_fee_amount"], (slv_row["sum_fee"], summary["total_pg_fee_amount"])
+          assert int(slv_row["late_cnt"]) >= 5, f"Expected >=5 late-arriving valid events in Silver, got {slv_row['late_cnt']}"
+
+          assert slv_accts == slv_accts_distinct == 10, (slv_accts, slv_accts_distinct)
+          assert slv_merch == slv_merch_distinct == 5, (slv_merch, slv_merch_distinct)
+          assert ledger_row["cnt"] == ledger_row["distinct_cnt"] == summary["ledger_entries_created"] == 88, ledger_row
+          assert Decimal(ledger_row["net_bal"]) == Decimal("0.0000"), ledger_row
+
+          # Verify fraud velocity alert fired for the targeted burst account
+          burst_acct = summary["fraud_burst_accounts"][0]
+          burst_alerts = [r for r in fraud_rows if r["account_id"] == burst_acct]
+          assert len(burst_alerts) >= 1, f"No fraud alert fired for burst account {burst_acct}: {fraud_rows}"
+          assert any(
+              r["alert_type"] == "HIGH_VELOCITY_AND_SPIKE"
+              and r["severity"] == "CRITICAL"
+              and r["txn_count"] >= 6
+              and Decimal(r["max_single_amount"]) >= Decimal("3500.0000")
+              for r in burst_alerts
+          ), f"Expected CRITICAL HIGH_VELOCITY_AND_SPIKE alert for {burst_acct}, got {burst_alerts}"
+
+          spark.stop()
+          print("All Iceberg Bronze/Silver/DLQ/Fraud assertions PASSED!")
+          EOF
+
+      - name: Verify Iceberg REST Metadata, Postgres Parity & Spark Health
+        run: |
+          echo "=== Iceberg REST namespaces & table metadata ==="
+          NS_JSON=$(curl -sf http://localhost:8181/v1/namespaces)
+          echo "namespaces=$NS_JSON"
+          echo "$NS_JSON" | python3 -c "
+          import sys, json
+          ns = [tuple(x) for x in json.load(sys.stdin).get('namespaces', [])]
+          assert ('bronze',) in ns and ('silver',) in ns, ns
+          "
+          META_LOC=$(curl -sf http://localhost:8181/v1/namespaces/silver/tables/transactions | python3 -c "
+          import sys, json
+          d = json.load(sys.stdin)
+          loc = d.get('metadata-location', '')
+          assert loc.startswith('s3://warehouse/silver/transactions/metadata/'), loc
+          print(loc)
+          ")
+          echo "silver.transactions metadata-location=$META_LOC"
+
+          echo "=== Postgres exact stats ==="
+          PG_STATS=$(docker compose exec -T postgres psql -U fintech -d fintech_oltp -tAc "SELECT COUNT(*) || '|' || SUM(amount)::NUMERIC(18,4) || '|' || SUM(fee_amount)::NUMERIC(18,4) FROM public.transactions;")
+          echo "PG_STATS=$PG_STATS"
+          test "$PG_STATS" = "51|24726.5300|247.6875"
+
+          echo "=== Spark container health & zero restarts ==="
+          HEALTH=$(docker inspect -f '{{.State.Health.Status}}' fintech-spark-streaming)
+          RESTARTS=$(docker inspect -f '{{.RestartCount}}' fintech-spark-streaming)
+          echo "spark health=$HEALTH restarts=$RESTARTS"
+          test "$HEALTH" = "healthy"
+          test "$RESTARTS" = "0"
+
+      - name: Resolve Iceberg REST Snapshots into DuckDB
+        run: |
+          docker compose up -d analytics
+          echo "Waiting for fintech-analytics to become healthy..."
+          timeout 90 bash -c "until [ \"\$(docker inspect -f '{{.State.Health.Status}}' fintech-analytics)\" = 'healthy' ]; do sleep 2; done"
+          echo "fintech-analytics is healthy!"
+          docker compose exec -T analytics python3 /app/analytics/resolve_iceberg_views.py > /tmp/resolve_report.json
+          cat /tmp/resolve_report.json
+          python3 - <<'EOF'
+          import json
+          with open("/tmp/resolve_report.json", "r", encoding="utf-8") as f:
+              r = json.load(f)
+          tables = r["tables"]
+          expected = {
+              "silver_accounts": 10,
+              "silver_merchants": 5,
+              "silver_transactions": 51,
+              "silver_ledger_entries": 88,
+              "bronze_transactions_dlq": 5,
+          }
+          for view_name, exp_cnt in expected.items():
+              info = tables[view_name]
+              assert info["metadata_location"].startswith("s3://warehouse/"), info
+              assert info["row_count"] == exp_cnt, f"{view_name}: expected {exp_cnt}, got {info}"
+          assert tables["silver_fraud_alerts"]["metadata_location"].startswith("s3://warehouse/")
+          assert tables["silver_fraud_alerts"]["row_count"] >= 1, tables["silver_fraud_alerts"]
+          print("All 6 Iceberg REST -> DuckDB iceberg_src views verified!")
+          EOF
+
+      - name: Build dbt Gold Models & Run Tests
+        run: |
+          docker compose exec -T analytics dbt run \
+            --project-dir /app/analytics/dbt_fintech \
+            --profiles-dir /app/analytics/dbt_fintech
+          docker compose exec -T analytics dbt test \
+            --project-dir /app/analytics/dbt_fintech \
+            --profiles-dir /app/analytics/dbt_fintech
+
+      - name: Audit Gold Star Schema Types, Grain & Fraud Flags
+        run: |
+          docker compose exec -T analytics python3 - <<'EOF'
+          import duckdb
+          from decimal import Decimal
+
+          con = duckdb.connect("/app/data/fintech_gold.duckdb", read_only=True)
+          models = [
+              "dim_account",
+              "dim_merchant",
+              "dim_date",
+              "fct_transactions",
+              "fct_ledger_summary",
+              "fct_fraud_alerts",
+          ]
+          counts = {}
+          for m in models:
+              cnt = con.execute(f"SELECT COUNT(*) FROM gold.{m}").fetchone()[0]
+              counts[m] = cnt
+              print(f"gold.{m}: {cnt} rows")
+
+          assert counts["dim_account"] == 10, counts
+          assert counts["dim_merchant"] == 5, counts
+          assert counts["dim_date"] >= 1, counts
+          assert counts["fct_transactions"] == 51, counts
+          assert counts["fct_ledger_summary"] >= 1, counts
+          assert counts["fct_fraud_alerts"] >= 1, counts
+
+          # Verify composite grain uniqueness on fct_ledger_summary
+          dup_ledger_grain = con.execute(
+              """
+              SELECT COUNT(*) FROM (
+                  SELECT date_key, account_id, currency, COUNT(*) AS c
+                  FROM gold.fct_ledger_summary
+                  GROUP BY 1, 2, 3
+                  HAVING COUNT(*) > 1
+              )
+              """
+          ).fetchone()[0]
+          assert dup_ledger_grain == 0, f"Duplicate grain in fct_ledger_summary: {dup_ledger_grain}"
+
+          # Verify exact DECIMAL(18,4) column types across Gold financial columns
+          decimal_cols = [
+              ("dim_account", "credit_limit"),
+              ("fct_transactions", "amount"),
+              ("fct_transactions", "fee_amount"),
+              ("fct_transactions", "net_amount"),
+              ("fct_ledger_summary", "total_debit"),
+              ("fct_ledger_summary", "total_credit"),
+              ("fct_ledger_summary", "net_ledger_delta"),
+              ("fct_fraud_alerts", "window_total_amount"),
+              ("fct_fraud_alerts", "max_single_amount"),
+          ]
+          for tbl, col in decimal_cols:
+              dtype = con.execute(
+                  "SELECT data_type FROM information_schema.columns WHERE table_schema = 'gold' AND table_name = ? AND column_name = ?",
+                  [tbl, col],
+              ).fetchone()[0]
+              print(f"  type gold.{tbl}.{col} = {dtype}")
+              assert dtype == "DECIMAL(18,4)", f"Expected DECIMAL(18,4) for gold.{tbl}.{col}, got {dtype}"
+
+          # Verify exact net_amount invariant and fraud flagging
+          net_mismatch = con.execute(
+              "SELECT COUNT(*) FROM gold.fct_transactions WHERE net_amount <> amount - fee_amount"
+          ).fetchone()[0]
+          assert net_mismatch == 0, f"net_amount mismatch rows: {net_mismatch}"
+
+          flagged_cnt = con.execute(
+              "SELECT COUNT(*) FROM gold.fct_transactions WHERE is_fraud_flagged = TRUE"
+          ).fetchone()[0]
+          print(f"gold.fct_transactions is_fraud_flagged=TRUE count: {flagged_cnt}")
+          assert flagged_cnt >= 6, f"Expected >= 6 fraud-flagged txns, got {flagged_cnt}"
+
+          txn_sum, fee_sum = con.execute(
+              "SELECT SUM(amount), SUM(fee_amount) FROM gold.fct_transactions"
+          ).fetchone()
+          ledger_cnt, ledger_net = con.execute(
+              "SELECT SUM(entry_count), SUM(net_ledger_delta) FROM gold.fct_ledger_summary"
+          ).fetchone()
+          assert isinstance(txn_sum, Decimal) and isinstance(fee_sum, Decimal) and isinstance(ledger_net, Decimal)
+          print(f"Gold totals: txn_sum={txn_sum:.4f}, fee_sum={fee_sum:.4f}, ledger_cnt={ledger_cnt}, ledger_net={ledger_net:.4f}")
+          assert f"{txn_sum:.4f}" == "24726.5300", txn_sum
+          assert f"{fee_sum:.4f}" == "247.6875", fee_sum
+          assert int(ledger_cnt) == 88, ledger_cnt
+          assert ledger_net == Decimal("0.0000"), ledger_net
+          con.close()
+          print("All Gold Star Schema audits PASSED!")
+          EOF
+
+      - name: Reconcile PostgreSQL vs. Gold (Zero-Variance Gate)
+        run: |
+          docker compose exec -T analytics python3 /app/analytics/reconcile.py > /tmp/reconcile_report.json
+          cat /tmp/reconcile_report.json
+          python3 - <<'EOF'
+          import json
+          with open("/tmp/reconcile_report.json", "r", encoding="utf-8") as f:
+              r = json.load(f)
+          assert r["status"] == "PASS", r
+          assert r["tolerance"] == "0.0000", r
+          assert r["checks"]["transaction_count_parity"]["pg"] == 51
+          assert r["checks"]["gross_amount_parity"]["pg"] == "24726.5300"
+          assert r["checks"]["gross_amount_parity"]["diff"] == "0.0000"
+          assert r["checks"]["fee_amount_parity"]["pg"] == "247.6875"
+          assert r["checks"]["fee_amount_parity"]["diff"] == "0.0000"
+          assert r["checks"]["double_entry_ledger_balance"]["pg_ledger_count"] == 88
+          assert r["checks"]["double_entry_ledger_balance"]["pg_ledger_imbalance"] == "0.0000"
+          assert r["checks"]["double_entry_ledger_balance"]["gold_ledger_imbalance"] == "0.0000"
+          print("Live Financial Reconciliation Gate PASSED with 0.0000 variance!")
+          EOF
+
+          # Negative gate check: prove 0.0001 variance triggers FAIL
+          docker compose exec -T analytics python3 -c "
+          from decimal import Decimal
+          from analytics.reconcile import evaluate_reconciliation
+          res = evaluate_reconciliation(
+              pg_count=10, gold_count=10,
+              pg_amount=Decimal('100.0001'), gold_amount=Decimal('100.0000'),
+              pg_fee=Decimal('1.0000'), gold_fee=Decimal('1.0000'),
+              pg_buckets={}, gold_buckets={},
+              pg_ledger_count=20, gold_ledger_count=20,
+              pg_ledger_imbalance=Decimal('0.0000'), gold_ledger_imbalance=Decimal('0.0000'),
+          )
+          assert res['status'] == 'FAIL', f'Expected FAIL on 0.0001 variance, got {res}'
+          print('Negative reconciliation gate verified: 0.0001 variance triggers FAIL!')
+          "
+
+      - name: Run Offline Unit Tests Inside Analytics Container
+        run: |
+          docker compose exec -T analytics pytest /app/tests/test_unit_transformations.py -v
+
+      - name: Run SIGKILL Chaos & E2E Pytest Suite
+        run: |
+          python3 -m venv /tmp/fintech-test-venv
+          /tmp/fintech-test-venv/bin/pip install -q --upgrade pip
+          /tmp/fintech-test-venv/bin/pip install -q \
+            pytest==8.3.5 \
+            psycopg2-binary==2.9.10 \
+            kafka-python-ng==2.2.3 \
+            requests==2.32.3 \
+            duckdb==1.2.2 \
+            Faker==33.1.0
+          PYTHONPATH="$PWD" /tmp/fintech-test-venv/bin/pytest \
+            tests/test_unit_transformations.py \
+            tests/test_cdc_pipeline_e2e.py \
+            tests/test_chaos_and_recovery.py \
+            -v -s --tb=long
+
+      - name: Verify Post-Recovery Spark Health & Zero OOM/Restarts
+        run: |
+          HEALTH=$(docker inspect -f '{{.State.Health.Status}}' fintech-spark-streaming)
+          OOM=$(docker inspect -f '{{.State.OOMKilled}}' fintech-spark-streaming)
+          RESTARTS=$(docker inspect -f '{{.RestartCount}}' fintech-spark-streaming)
+          echo "post-recovery spark health=$HEALTH oom_killed=$OOM restarts=$RESTARTS"
+          test "$HEALTH" = "healthy"
+          test "$OOM" = "false"
+          test "$RESTARTS" = "0"
+
+      - name: Capture live memory footprint
+        if: always()
+        run: |
+          docker compose ps -a || true
+          docker stats --no-stream --format "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}" || true
+
+      - name: Dump service logs and health diagnostics on failure
+        if: failure()
+        run: |
+          for c in fintech-postgres fintech-kafka fintech-debezium fintech-minio fintech-iceberg-rest fintech-spark-streaming fintech-analytics; do
+            echo "=== HEALTH: $c ==="
+            docker inspect --format 'Status={{.State.Status}} Exit={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Restarts={{.RestartCount}} Health={{json .State.Health.Status}}' "$c" 2>/dev/null || true
+          done
+          echo "=== SPARK CHECKPOINTS ==="
+          docker compose exec -T spark-streaming bash -c 'for d in /opt/spark/checkpoints/*; do echo "-- $d --"; ls -la "$d/offsets" 2>/dev/null | tail -n 10; done' 2>/dev/null || true
+          echo "=== DBT LOG (LAST 120) ==="
+          tail -n 120 analytics/dbt_fintech/logs/dbt.log 2>/dev/null || true
+          echo "=== ANALYTICS LOGS (LAST 100) ==="
+          docker compose logs --no-color --tail=100 analytics 2>/dev/null || true
+          echo "=== SPARK STREAMING FILTERED LOGS (FIRST 200) ==="
+          docker compose logs --no-color spark-streaming 2>&1 | grep -v -E "DiskBlockObjectWriter|BlockManager|SecurityManager|ResourceProfile|ResolveWriteToStream|MapOutputTracker" | head -n 200 || true
+          echo "=== SPARK STREAMING FILTERED LOGS (LAST 200) ==="
+          docker compose logs --no-color spark-streaming 2>&1 | grep -v -E "DiskBlockObjectWriter|BlockManager|SecurityManager|ResourceProfile|ResolveWriteToStream|MapOutputTracker" | tail -n 200 || true
+          echo "=== OTHER SERVICES (LAST 60) ==="
+          docker compose logs --no-color --tail=60 postgres kafka debezium minio iceberg-rest || true
+
+      - name: Tear down Docker stack and volumes
+        if: always()
+        run: docker compose down -v --remove-orphans
