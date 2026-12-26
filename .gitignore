@@ -1,0 +1,34 @@
+# Environment & secrets
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# DuckDB & local analytics data
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp*
+data/
+
+# dbt artifacts
+analytics/dbt_fintech/target/
+analytics/dbt_fintech/dbt_packages/
+analytics/dbt_fintech/logs/
+
+# Spark checkpoints / local scratch
+checkpoints/
+spark-warehouse/
+derby.log
+metastore_db/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

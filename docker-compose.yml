@@ -1,0 +1,330 @@
+# Real-Time FinTech CDC Lakehouse & Fraud Engine
+# All services enforce strict mem_limit (< 9 GB total) and healthchecks (except one-shot minio-init).
+# Kafka runs in KRaft mode — NO Zookeeper.
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    container_name: fintech-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fintech}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fintech_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-fintech_oltp}
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=6
+      - -c
+      - max_wal_senders=6
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - max_connections=60
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    mem_limit: 512m
+    mem_reservation: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fintech} -d ${POSTGRES_DB:-fintech_oltp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: fintech-kafka
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xms384m -Xmx512m"
+    ports:
+      - "9092:9092"
+    mem_limit: 1024m
+    mem_reservation: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  debezium:
+    image: quay.io/debezium/connect:2.7.3.Final
+    container_name: fintech-debezium
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: "kafka:29092"
+      GROUP_ID: "fintech-cdc-connect"
+      CONFIG_STORAGE_TOPIC: "debezium_configs"
+      OFFSET_STORAGE_TOPIC: "debezium_offsets"
+      STATUS_STORAGE_TOPIC: "debezium_statuses"
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_TOPIC_CREATION_ENABLE: "true"
+      KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xms384m -Xmx512m"
+    ports:
+      - "8083:8083"
+    mem_limit: 1024m
+    mem_reservation: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 25s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  minio:
+    image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+    container_name: fintech-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    mem_limit: 512m
+    mem_reservation: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-12-16T00-00-00Z
+    container_name: fintech-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-warehouse}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+        mc mb --ignore-existing "local/$${MINIO_BUCKET}"
+        mc anonymous set none "local/$${MINIO_BUCKET}"
+        echo "MinIO/Silo bucket '$${MINIO_BUCKET}' ready."
+    mem_limit: 128m
+    mem_reservation: 64m
+    restart: "no"
+    networks:
+      - fintech-net
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:1.6.0
+    container_name: fintech-iceberg-rest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-admin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      CATALOG_WAREHOUSE: "s3://${MINIO_BUCKET:-warehouse}/"
+      CATALOG_CATALOG__IMPL: "org.apache.iceberg.jdbc.JdbcCatalog"
+      CATALOG_URI: "jdbc:postgresql://postgres:5432/${ICEBERG_CATALOG_DB:-iceberg_catalog}"
+      CATALOG_JDBC_USER: ${POSTGRES_USER:-fintech}
+      CATALOG_JDBC_PASSWORD: ${POSTGRES_PASSWORD:-fintech_secret}
+      CATALOG_IO__IMPL: "org.apache.iceberg.aws.s3.S3FileIO"
+      CATALOG_S3_ENDPOINT: "http://minio:9000"
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      JAVA_TOOL_OPTIONS: "-Xms128m -Xmx256m"
+    ports:
+      - "8181:8181"
+    mem_limit: 512m
+    mem_reservation: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config >/dev/null 2>&1 || wget -qO- http://localhost:8181/v1/config >/dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/8181 && printf \"GET /v1/config HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \" 200 \"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  spark-streaming:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: fintech-spark-streaming:3.5.3
+    container_name: fintech-spark-streaming
+    depends_on:
+      kafka:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      iceberg-rest:
+        condition: service_healthy
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - ${SPARK_DRIVER_MEMORY:-1024m}
+      - /app/streaming/cdc_lakehouse_job.py
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      ICEBERG_REST_URI: "http://iceberg-rest:8181"
+      ICEBERG_WAREHOUSE: "s3://${MINIO_BUCKET:-warehouse}/"
+      MINIO_ENDPOINT: "http://minio:9000"
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-admin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      CHECKPOINT_BASE_DIR: "/opt/spark/checkpoints"
+      SPARK_MASTER: "local[2]"
+      SPARK_DRIVER_MEMORY: "${SPARK_DRIVER_MEMORY:-1024m}"
+      SPARK_SHUFFLE_PARTITIONS: "${SPARK_SHUFFLE_PARTITIONS:-4}"
+    ports:
+      - "4040:4040"
+    volumes:
+      - ./streaming:/app/streaming:ro
+      - spark_checkpoints:/opt/spark/checkpoints
+    mem_limit: 2560m
+    mem_reservation: 1024m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4040/api/v1/applications >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  chaos-producer:
+    build:
+      context: .
+      dockerfile: docker/python-app/Dockerfile
+    image: fintech-chaos-producer:3.12
+    container_name: fintech-chaos-producer
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      PG_HOST: "postgres"
+      PG_PORT: "5432"
+      PG_USER: ${POSTGRES_USER:-fintech}
+      PG_PASSWORD: ${POSTGRES_PASSWORD:-fintech_secret}
+      PG_DB: ${POSTGRES_DB:-fintech_oltp}
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      TXN_TOPIC: ${TXN_TOPIC:-fintech.public.transactions}
+    volumes:
+      - ./producer:/app/producer:ro
+    mem_limit: 384m
+    mem_reservation: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import psycopg2, kafka\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+  analytics:
+    build:
+      context: .
+      dockerfile: docker/analytics/Dockerfile
+    image: fintech-analytics:3.12
+    container_name: fintech-analytics
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      iceberg-rest:
+        condition: service_healthy
+    environment:
+      PG_HOST: "postgres"
+      PG_PORT: "5432"
+      PG_USER: ${POSTGRES_USER:-fintech}
+      PG_PASSWORD: ${POSTGRES_PASSWORD:-fintech_secret}
+      PG_DB: ${POSTGRES_DB:-fintech_oltp}
+      ICEBERG_REST_URI: "http://iceberg-rest:8181"
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      DUCKDB_PATH: "/app/data/fintech_gold.duckdb"
+    volumes:
+      - ./analytics:/app/analytics
+      - ./producer:/app/producer:ro
+      - ./streaming:/app/streaming:ro
+      - ./tests:/app/tests:ro
+      - analytics_data:/app/data
+    mem_limit: 1024m
+    mem_reservation: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import duckdb, dbt\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - fintech-net
+
+volumes:
+  postgres_data:
+  minio_data:
+  spark_checkpoints:
+  analytics_data:
+
+networks:
+  fintech-net:
+    driver: bridge
