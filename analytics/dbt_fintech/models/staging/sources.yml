@@ -1,0 +1,21 @@
+version: 2
+
+sources:
+  - name: iceberg_src
+    schema: iceberg_src
+    description: >
+      DuckDB views resolved atomically by analytics/resolve_iceberg_views.py from
+      Iceberg REST Catalog metadata-location pointers on MinIO/Silo S3 storage.
+    tables:
+      - name: silver_accounts
+        description: Deduplicated Silver accounts from lakehouse.silver.accounts
+      - name: silver_merchants
+        description: Deduplicated Silver merchants from lakehouse.silver.merchants
+      - name: silver_transactions
+        description: Deduplicated Silver transactions from lakehouse.silver.transactions
+      - name: silver_ledger_entries
+        description: Deduplicated Silver double-entry ledger entries from lakehouse.silver.ledger_entries
+      - name: silver_fraud_alerts
+        description: Real-time 5m/1m sliding window fraud alerts from lakehouse.silver.fraud_alerts
+      - name: bronze_transactions_dlq
+        description: Dead Letter Queue poison pills from lakehouse.bronze.transactions_dlq

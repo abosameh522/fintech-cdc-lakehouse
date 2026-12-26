@@ -1,0 +1,260 @@
+version: 2
+
+models:
+  - name: dim_account
+    description: Account dimension (1 row per account_id).
+    columns:
+      - name: account_key
+        tests:
+          - not_null
+          - unique
+      - name: account_id
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        tests:
+          - not_null
+      - name: account_number
+        tests:
+          - not_null
+          - unique
+      - name: account_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['CHECKING', 'SAVINGS', 'CREDIT', 'MERCHANT_SETTLEMENT']
+      - name: currency
+        tests:
+          - not_null
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['ACTIVE', 'FROZEN', 'CLOSED']
+      - name: credit_limit
+        tests:
+          - not_null
+      - name: created_at
+        tests:
+          - not_null
+      - name: updated_at
+        tests:
+          - not_null
+
+  - name: dim_merchant
+    description: Merchant dimension (1 row per merchant_id).
+    columns:
+      - name: merchant_key
+        tests:
+          - not_null
+          - unique
+      - name: merchant_id
+        tests:
+          - not_null
+          - unique
+      - name: merchant_name
+        tests:
+          - not_null
+      - name: mcc_code
+        tests:
+          - not_null
+      - name: country_code
+        tests:
+          - not_null
+      - name: risk_tier
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['LOW', 'MEDIUM', 'HIGH']
+      - name: created_at
+        tests:
+          - not_null
+      - name: updated_at
+        tests:
+          - not_null
+
+  - name: dim_date
+    description: Calendar date dimension (1 row per day).
+    columns:
+      - name: date_key
+        tests:
+          - not_null
+          - unique
+      - name: full_date
+        tests:
+          - not_null
+          - unique
+      - name: year
+        tests:
+          - not_null
+      - name: quarter
+        tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4]
+      - name: month
+        tests:
+          - not_null
+      - name: day
+        tests:
+          - not_null
+      - name: day_of_week
+        tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4, 5, 6, 7]
+      - name: is_weekend
+        tests:
+          - not_null
+
+  - name: fct_transactions
+    description: Deduplicated transaction fact table (1 row per transaction_id).
+    columns:
+      - name: transaction_id
+        tests:
+          - not_null
+          - unique
+      - name: account_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_key
+      - name: merchant_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_merchant')
+              field: merchant_key
+      - name: date_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_date')
+              field: date_key
+      - name: account_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_id
+      - name: merchant_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_merchant')
+              field: merchant_id
+      - name: transaction_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['PURCHASE', 'REFUND', 'TRANSFER', 'WITHDRAWAL', 'DEPOSIT']
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['COMPLETED', 'PENDING', 'DECLINED', 'REVERSED']
+      - name: amount
+        tests:
+          - not_null
+      - name: fee_amount
+        tests:
+          - not_null
+      - name: net_amount
+        tests:
+          - not_null
+      - name: currency
+        tests:
+          - not_null
+      - name: event_time
+        tests:
+          - not_null
+      - name: is_fraud_flagged
+        tests:
+          - not_null
+
+  - name: fct_ledger_summary
+    description: Daily double-entry ledger summary fact table (1 row per date_key, account_id, currency).
+    columns:
+      - name: date_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_date')
+              field: date_key
+      - name: account_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_key
+      - name: account_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_id
+      - name: currency
+        tests:
+          - not_null
+      - name: total_debit
+        tests:
+          - not_null
+      - name: total_credit
+        tests:
+          - not_null
+      - name: net_ledger_delta
+        tests:
+          - not_null
+      - name: entry_count
+        tests:
+          - not_null
+
+  - name: fct_fraud_alerts
+    description: Real-time sliding-window fraud velocity and amount spike alerts (1 row per alert_id).
+    columns:
+      - name: alert_id
+        tests:
+          - not_null
+          - unique
+      - name: account_key
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_key
+      - name: account_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_account')
+              field: account_id
+      - name: window_start
+        tests:
+          - not_null
+      - name: window_end
+        tests:
+          - not_null
+      - name: txn_count
+        tests:
+          - not_null
+      - name: window_total_amount
+        tests:
+          - not_null
+      - name: max_single_amount
+        tests:
+          - not_null
+      - name: alert_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['HIGH_VELOCITY', 'AMOUNT_SPIKE', 'HIGH_VELOCITY_AND_SPIKE']
+      - name: severity
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['MEDIUM', 'HIGH', 'CRITICAL']
+      - name: detected_at
+        tests:
+          - not_null

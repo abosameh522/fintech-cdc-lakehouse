@@ -1,0 +1,15 @@
+dbt_fintech:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '/app/data/fintech_gold.duckdb') }}"
+      schema: gold
+      threads: 1
+      extensions:
+        - httpfs
+        - avro
+        - iceberg
+      settings:
+        memory_limit: '512MB'
+        threads: 2
